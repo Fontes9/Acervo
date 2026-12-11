@@ -1,76 +1,171 @@
-# Acervo
+Acervo — Art Institute of Chicago Gallery Android App
+=====================================================
 
-![Android](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android&logoColor=white)
-![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)
-![Licença](https://img.shields.io/badge/Licen%C3%A7a-MIT-blue)
+Summary
+-------
 
-Aplicação Android para explorar obras de arte do **Art Institute of Chicago** através da respetiva API REST pública. Permite consultar uma galeria de obras, abrir a ficha detalhada de cada peça e guardar obras nos favoritos para acesso rápido.
+This repository contains **Acervo**, a native Android application written in **Kotlin** with **Jetpack Compose**, **Navigation Compose**, **OkHttp**, and **Coil 3**. It lets users browse artworks from the **Art Institute of Chicago** public REST API, inspect detailed metadata and high-resolution IIIF images, share artwork links via Android's native share sheet, and curate an in-session favorites list.
 
-## Índice
+Introduction
+------------
 
-- [Pré-requisitos e instalação](#pré-requisitos-e-instalação)
-- [Como usar](#como-usar)
-- [Contribuição e licença](#contribuição-e-licença)
+**Acervo** turns the Art Institute of Chicago's open collection into a clean two-tab mobile gallery:
 
-## Pré-requisitos e instalação
+1. **Gallery (`ArtworkListView`)**: On launch, the app fetches the first 30 artworks (`page=1&limit=30`) from the museum's REST API, displaying each piece with a cropped thumbnail, title, and artist name. Loading, empty, and retryable error states are handled explicitly.
+2. **Artwork Detail (`ArtworkDetailView`)**: Selecting an artwork navigates to `artwork/{artworkId}` and requests the full detail fields (`medium_display`, `place_of_origin`, `dimensions`, `credit_line`) along with its IIIF image. The top app bar dynamically exposes **Share** (launching an `Intent.ACTION_SEND` chooser with `https://www.artic.edu/artworks/{id}`) and **Favorite** toggle actions.
+3. **Favorites (`FavoritesView`)**: Accessible from the bottom navigation bar, this tab lists all artworks bookmarked during the session using the same `ArtworkRow` component, or presents an empty-state call to action that returns to the gallery.
 
-### Dependências necessárias
+#### Art Institute of Chicago API & IIIF Image API
 
-- **Android Studio** (versão recente com suporte a Kotlin e Jetpack Compose)
-- **JDK 17+** (incluído no Android Studio)
-- **Android SDK** com API 24+ (emulador ou dispositivo físico com ligação à Internet)
+Acervo consumes two public, unauthenticated endpoints from the Art Institute of Chicago:
 
-### Instalação e compilação
+- **Collection list**:
+  ```text
+  GET https://api.artic.edu/api/v1/artworks?page=1&limit=30&fields=id,title,image_id,artist_title,date_display
+  ```
+- **Artwork detail**:
+  ```text
+  GET https://api.artic.edu/api/v1/artworks/{id}?fields=id,title,image_id,artist_title,date_display,medium_display,place_of_origin,dimensions,credit_line
+  ```
+- **IIIF Image URL** (constructed in `Helpers.kt` whenever `image_id` is non-null):
+  ```text
+  https://www.artic.edu/iiif/2/{imageId}/full/843,/0/default.jpg
+  ```
 
-```bash
-git clone https://github.com/Fontes9/Acervo.git
-cd Acervo
+Android Architecture
+--------------------
+
+Acervo implements a streamlined **Single-Activity MVVM** architecture using Jetpack Compose, Navigation Compose, a shared `ArtworkViewModel` exposing a `StateFlow<ArtworkViewState>`, asynchronous **OkHttp** networking, and **Coil 3** (`coil-compose` + `coil-network-okhttp`) for image loading.
+
+From the bottom up, we now describe the implementation of each of the represented components:
+
+### Data Model & JSON Parsing (`Artwork` & `Helpers.kt`)
+
+`Artwork` in `com.upca.acervo.models` models both list summaries and full artwork details, with companion factory methods (`fromListJson`, `fromDetailJson`) that parse `org.json.JSONObject` responses and supply Portuguese fallbacks (`"Sem título"`, `"Artista desconhecido"`):
+
+| `Artwork` | |
+|---|---|
+| `id` | `Int` |
+| `title` | `String` |
+| `imageUrl` | `String?` |
+| `artist` | `String` |
+| `date` | `String` |
+| `medium` | `String` |
+| `origin` | `String` |
+| `dimensions` | `String` |
+| `creditLine` | `String` |
+
+```kotlin
+data class Artwork(
+    val id: Int,
+    val title: String,
+    val imageUrl: String?,
+    val artist: String,
+    val date: String,
+    val medium: String = "",
+    val origin: String = "",
+    val dimensions: String = "",
+    val creditLine: String = ""
+) {
+    companion object {
+        fun fromListJson(json: JSONObject): Artwork {
+            val imageId = if (json.isNull("image_id")) null else json.optString("image_id")
+
+            return Artwork(
+                id = json.getInt("id"),
+                title = json.text("title").ifBlank { "Sem título" },
+                imageUrl = artworkImageUrl(imageId),
+                artist = json.text("artist_title").ifBlank { "Artista desconhecido" },
+                date = json.text("date_display")
+            )
+        }
+
+        fun fromDetailJson(json: JSONObject): Artwork {
+            return fromListJson(json).copy(
+                medium = json.text("medium_display"),
+                origin = json.text("place_of_origin"),
+                dimensions = json.text("dimensions"),
+                creditLine = json.text("credit_line")
+            )
+        }
+    }
+}
 ```
 
-No Windows (PowerShell/CMD):
+`Helpers.kt` provides `artworkImageUrl(imageId)` to assemble IIIF URLs and `shareArtwork(context, id)` to invoke Android's `Intent.createChooser` for sharing artwork links.
 
-```powershell
-.\gradlew.bat :app:assembleDebug
+### ViewModel & Networking (`ArtworkViewModel`)
+
+`ArtworkViewModel` owns an `OkHttpClient` instance and a single `MutableStateFlow<ArtworkViewState>` exposed as `uiState: StateFlow<ArtworkViewState>`. On `init`, it triggers `fetchArtworks()`. Both `fetchArtworks()` and `fetchArtwork(id)` execute asynchronously via `client.newCall(request).enqueue(object : Callback { ... })` and update `_uiState` thread-safely via `_uiState.update { ... }`:
+
+```kotlin
+data class ArtworkViewState(
+    val artworks: List<Artwork> = emptyList(),
+    val favorites: List<Artwork> = emptyList(),
+    val selected: Artwork? = null,
+    val isLoading: Boolean = false,
+    val isLoadingDetail: Boolean = false,
+    val error: String? = null,
+    val detailError: String? = null
+)
+
+class ArtworkViewModel : ViewModel() {
+    private val client = OkHttpClient()
+    private val baseUrl = "https://api.artic.edu/api/v1/artworks"
+    [...]
+    fun fetchArtwork(id: Int) {
+        _uiState.update {
+            it.copy(isLoadingDetail = true, detailError = null, selected = null)
+        }
+
+        val request = Request.Builder()
+            .url("$baseUrl/$id?fields=$detailFields")
+            .build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                _uiState.update {
+                    it.copy(isLoadingDetail = false, detailError = "Sem ligação à internet.")
+                }
+            }
+            [...]
+        })
+    }
+
+    fun toggleFavorite(artwork: Artwork) {
+        _uiState.update { state ->
+            val exists = state.favorites.any { it.id == artwork.id }
+            state.copy(
+                favorites = if (exists) state.favorites.filterNot { it.id == artwork.id }
+                            else state.favorites + artwork
+            )
+        }
+    }
+}
 ```
 
-No macOS/Linux:
+### UI — Jetpack Compose, Navigation & Shared Chrome
 
-```bash
-./gradlew :app:assembleDebug
-```
+`MainActivity` enables edge-to-edge layout and mounts `AcervoApp()`, which coordinates a `NavHost` across the sealed `Screen` routes (`Gallery`, `Favorites`, `ArtworkDetail("artwork/{artworkId}")`) using a shared `ArtworkViewModel`:
 
-Em alternativa, abra a pasta `Acervo` no **Android Studio**, aguarde pelo **Gradle Sync** e clique em **Run**.
+- **`MyTopBar` & `ArtworkActions`**: Dynamically displays either the section title or the selected artwork's title, shows a back arrow on detail screens, and renders Share and Favorite icon buttons when an artwork is selected.
+- **`MyBottomBar`**: Displays the `Obras` and `Favoritos` tabs on top-level screens, preserving tab state via `saveState = true` and `restoreState = true`.
+- **`ArtworkListView`, `ArtworkDetailView`, `ArtworkRow`, `FavoritesView`**: Separate ViewModel-bound containers from stateless `*Content` composables (with `@Preview` support) and render remote IIIF images with Coil 3's `AsyncImage`.
 
-## Como usar
+Discussion
+----------
 
-1. **Explorar o catálogo**: ao abrir a aplicação, são carregadas automaticamente obras da API pública `https://api.artic.edu/api/v1/artworks` com título, autor, data e imagem.
-2. **Consultar detalhes**: toque numa obra da lista para ver informações adicionais (técnica/suporte, local de origem, dimensões e linha de crédito).
-3. **Gerir favoritos**: adicione ou remova obras nos favoritos e consulte a sua seleção através da barra de navegação inferior.
+Acervo demonstrates a clean, dependency-light approach to consuming a public REST + IIIF image API in Jetpack Compose. Sharing a single `ArtworkViewModel` across the gallery, detail, and favorites routes keeps favorite toggles immediately reflected across screens, while stateless `*Content` composables allow rich Compose previews without network calls.
 
-### Estrutura principal
+Several architectural trade-offs highlight natural next steps for scaling the app:
 
-```text
-app/src/main/java/com/upca/acervo/
-├── MainActivity.kt               # Ponto de entrada e navegação
-├── Helpers.kt                    # Funções auxiliares
-├── models/Artwork.kt             # Modelo de obra e parsing JSON
-└── ui/
-    ├── components/               # Barra superior, barra inferior e ações
-    ├── home/                     # Lista, linha, detalhe e ViewModel (OkHttp)
-    ├── favorites/                # Ecrã de obras favoritas
-    └── theme/                    # Paleta, tipografia e tema
-```
+- **Persisting favorites locally**: Favorites currently live in memory inside `ArtworkViewState.favorites`, so they are lost when the app process terminates. Introducing a local **Room** database (or DataStore) behind a dedicated `ArtworkRepository` would persist bookmarks across restarts and enable offline viewing of saved artworks.
+- **Repository abstraction & pagination**: Moving OkHttp calls out of `ArtworkViewModel` into a repository using coroutine-based requests (and cancelling in-flight calls in `onCleared`) would improve testability and make it straightforward to add infinite scroll pagination (`page=2`, `page=3`, …) and search queries against `/api/v1/artworks/search`.
+- **Type-safe serialization**: Manual `org.json.JSONObject` parsing keeps dependencies minimal, though adopting `kotlinx.serialization` or Moshi would reduce boilerplate as more Art Institute fields are displayed.
 
-## Contribuição e licença
+License & copyright
+-------------------
 
-### Contribuição
+Copyright 2026 Tiago Fontes
 
-Contribuições e sugestões de melhoria são bem-vindas:
-
-1. Abra uma *issue* para reportar erros ou propor novas funcionalidades.
-2. Faça *fork* do repositório e crie uma *branch* para a sua alteração (`git checkout -b feature/minha-melhoria`).
-3. Submeta um *Pull Request* com uma descrição clara das alterações.
-
-### Licença
-
-Este projeto está disponível sob a licença **MIT**. Consulte os termos da licença MIT para mais detalhes.
+Licensed under [MIT License](LICENSE)
